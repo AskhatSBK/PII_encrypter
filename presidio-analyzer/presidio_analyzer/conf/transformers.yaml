@@ -5,6 +5,11 @@ models:
     model_name:
       spacy: en_core_web_sm
       transformers: StanfordAIMI/stanford-deidentifier-base
+  -
+    lang_code: ru
+    model_name:
+      spacy: ru_core_news_lg
+      transformers: DeepPavlov/rubert-base-cased-conversational
 
 ner_model_configuration:
   labels_to_ignore:

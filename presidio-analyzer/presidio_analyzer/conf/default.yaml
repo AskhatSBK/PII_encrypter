@@ -3,7 +3,10 @@ models:
   -
     lang_code: en
     model_name: en_core_web_lg
-
+  -
+    lang_code: ru
+    model_name: ru_core_news_lg
+    
 ner_model_configuration:
   model_to_presidio_entity_mapping:
     PER: PERSON
