@@ -15,3 +15,16 @@ services:
       - PORT=5001
     ports:
       - "5002:5001"
+  middleware:
+    build:
+      context: ./middleware
+    environment:
+      - ANALYZER_URL=http://presidio-analyzer:5001
+      - ANONYMIZER_URL=http://presidio-anonymizer:5001
+      - ENCRYPT_KEY=${ENCRYPT_KEY}
+      - LANGUAGE=${LANGUAGE:-en}
+    ports:
+      - "8080:8080"
+    depends_on:
+      - presidio-analyzer
+      - presidio-anonymizer
