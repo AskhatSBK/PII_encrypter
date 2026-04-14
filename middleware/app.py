@@ -1,6 +1,8 @@
 """Presidio middleware: anonymize PII and deanonymize after LLM response."""
 
 import asyncio
+import io
+import json
 import logging
 import os
 import re
@@ -9,7 +11,7 @@ import tempfile
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from pydantic import BaseModel, field_validator
 
 logger = logging.getLogger(__name__)
@@ -25,6 +27,9 @@ MAX_LANGUAGES = int(os.getenv("MAX_LANGUAGES", "5"))
 MAX_FORCE_ENCRYPT_ENTRIES = int(os.getenv("MAX_FORCE_ENCRYPT_ENTRIES", "20"))
 MAX_FORCE_ENCRYPT_ENTRY_LENGTH = int(os.getenv("MAX_FORCE_ENCRYPT_ENTRY_LENGTH", "200"))
 SUPPORTED_LANGUAGES = set(os.getenv("SUPPORTED_LANGUAGES", "en,ru").split(","))
+LISTS_CACHE_PATH = os.path.normpath(
+    os.getenv("LISTS_CACHE_PATH", os.path.join(os.path.dirname(__file__), "lists_cache.json"))
+)
 
 # --- Key rotation ---
 _ROTATION_INTERVALS = {
@@ -126,10 +131,16 @@ app = FastAPI(title="Presidio PII Middleware", lifespan=lifespan)
 
 # --- Request / Response models ---
 
+class ForceEncryptEntry(BaseModel):
+    value: str
+    entity_type: str = "CUSTOM"
+
+
 class AnonymizeRequest(BaseModel):
     text: str
     languages: list[str] | None = None
-    force_encrypt: list[str] | None = None
+    force_encrypt: list[str | ForceEncryptEntry] | None = None
+    force_no_encrypt: list[str] | None = None
 
     @field_validator("text")
     @classmethod
@@ -158,9 +169,24 @@ class AnonymizeRequest(BaseModel):
         if len(v) > MAX_FORCE_ENCRYPT_ENTRIES:
             raise ValueError(f"Too many force_encrypt entries (max {MAX_FORCE_ENCRYPT_ENTRIES})")
         for entry in v:
-            if len(entry) > MAX_FORCE_ENCRYPT_ENTRY_LENGTH:
+            entry_value = entry if isinstance(entry, str) else entry.value
+            if len(entry_value) > MAX_FORCE_ENCRYPT_ENTRY_LENGTH:
                 raise ValueError(
                     f"force_encrypt entry too long (max {MAX_FORCE_ENCRYPT_ENTRY_LENGTH} chars)"
+                )
+        return v
+
+    @field_validator("force_no_encrypt")
+    @classmethod
+    def validate_force_no_encrypt(cls, v: list[str] | None) -> list[str] | None:
+        if not v:
+            return v
+        if len(v) > MAX_FORCE_ENCRYPT_ENTRIES:
+            raise ValueError(f"Too many force_no_encrypt entries (max {MAX_FORCE_ENCRYPT_ENTRIES})")
+        for entry in v:
+            if len(entry) > MAX_FORCE_ENCRYPT_ENTRY_LENGTH:
+                raise ValueError(
+                    f"force_no_encrypt entry too long (max {MAX_FORCE_ENCRYPT_ENTRY_LENGTH} chars)"
                 )
         return v
 
@@ -187,6 +213,109 @@ class DeanonymizeResponse(BaseModel):
     text: str
 
 
+# --- Lists cache helpers ---
+
+def _load_cached_lists() -> dict[str, list]:
+    """Load persisted force_encrypt / force_no_encrypt from JSON cache."""
+    if not os.path.isfile(LISTS_CACHE_PATH):
+        logger.warning("No lists cache found at %s — XLS not uploaded yet. Cached lists will be empty.", LISTS_CACHE_PATH)
+        return {"force_encrypt": [], "force_no_encrypt": []}
+    try:
+        with open(LISTS_CACHE_PATH, encoding="utf-8") as f:
+            cache = json.load(f)
+        force_encrypt = []
+        for entry in cache.get("force_encrypt", []):
+            if isinstance(entry, str):
+                force_encrypt.append(entry)
+            elif isinstance(entry, dict) and "value" in entry:
+                force_encrypt.append(ForceEncryptEntry(**entry))
+        return {
+            "force_encrypt": force_encrypt,
+            "force_no_encrypt": [str(v) for v in cache.get("force_no_encrypt", [])],
+        }
+    except Exception as exc:
+        logger.error("Failed to load lists cache from %s: %s", LISTS_CACHE_PATH, exc)
+        return {"force_encrypt": [], "force_no_encrypt": []}
+
+
+def _save_cached_lists(data: dict) -> None:
+    """Atomically persist lists to JSON cache."""
+    dir_ = os.path.dirname(os.path.abspath(LISTS_CACHE_PATH))
+    os.makedirs(dir_, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=dir_, delete=False, suffix=".tmp", encoding="utf-8") as tmp:
+        json.dump(data, tmp, ensure_ascii=False, indent=2)
+        tmp_path = tmp.name
+    os.replace(tmp_path, LISTS_CACHE_PATH)
+    logger.info("Lists cache saved to %s", LISTS_CACHE_PATH)
+
+
+def _parse_xls_file(content: bytes, filename: str) -> dict:
+    """Parse .xls/.xlsx bytes and return {force_encrypt, force_no_encrypt}.
+
+    Expected columns (case-insensitive): Blacklist, B-Entity, Whitelist, W-Entity.
+    Missing columns are handled gracefully with a warning.
+    """
+    lower_name = filename.lower()
+    try:
+        if lower_name.endswith(".xlsx"):
+            import openpyxl  # noqa: PLC0415
+            wb = openpyxl.load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+            ws = wb.active
+            rows = [tuple(cell.value for cell in row) for row in ws.iter_rows()]
+        elif lower_name.endswith(".xls"):
+            import xlrd  # noqa: PLC0415
+            wb = xlrd.open_workbook(file_contents=content)
+            ws = wb.sheet_by_index(0)
+            rows = [tuple(ws.row_values(i)) for i in range(ws.nrows)]
+        else:
+            raise ValueError(f"Unsupported format '{filename}'. Use .xls or .xlsx.")
+    except (ValueError, ImportError):
+        raise
+    except Exception as exc:
+        raise ValueError(f"Failed to read file: {exc}") from exc
+
+    if not rows:
+        logger.warning("Uploaded file '%s' is empty.", filename)
+        return {"force_encrypt": [], "force_no_encrypt": []}
+
+    # Map column names to indices (case-insensitive)
+    header = [str(h).strip().lower() if h is not None else "" for h in rows[0]]
+    known = ("blacklist", "b-entity", "whitelist")
+    col = {name: header.index(name) for name in known if name in header}
+
+    if "blacklist" not in col:
+        logger.warning("'Blacklist' column missing in '%s' — force_encrypt will be empty.", filename)
+    if "b-entity" not in col:
+        logger.warning("'B-Entity' column missing in '%s' — entity_type defaults to CUSTOM.", filename)
+    if "whitelist" not in col:
+        logger.warning("'Whitelist' column missing in '%s' — force_no_encrypt will be empty.", filename)
+    force_encrypt: list = []
+    force_no_encrypt: list[str] = []
+
+    def _cell(row: tuple, idx: int) -> str | None:
+        v = row[idx] if idx < len(row) else None
+        s = str(v).strip() if v is not None else ""
+        return s if s and s.lower() != "none" else None
+
+    for row in rows[1:]:
+        if "blacklist" in col:
+            value = _cell(row, col["blacklist"])
+            if value:
+                entity_type = (_cell(row, col["b-entity"]) if "b-entity" in col else None) or "CUSTOM"
+                force_encrypt.append({"value": value, "entity_type": entity_type})
+
+        if "whitelist" in col:
+            value = _cell(row, col["whitelist"])
+            if value:
+                force_no_encrypt.append(value)
+
+    logger.info(
+        "Parsed '%s': %d force_encrypt, %d force_no_encrypt entries.",
+        filename, len(force_encrypt), len(force_no_encrypt),
+    )
+    return {"force_encrypt": force_encrypt, "force_no_encrypt": force_no_encrypt}
+
+
 # --- Endpoints ---
 
 @app.get("/health")
@@ -194,10 +323,85 @@ def health():
     return {"status": "ok", "key_rotation": key_manager.rotation}
 
 
+@app.post("/upload-lists")
+async def upload_lists(file: UploadFile = File(...)):
+    """Upload .xls/.xlsx to populate persistent force_encrypt / force_no_encrypt lists.
+
+    Columns: Blacklist (→ force_encrypt), B-Entity (entity type for blacklist),
+             Whitelist (→ force_no_encrypt), W-Entity (parsed but not yet applied).
+    Missing columns are tolerated — a warning is logged for each.
+    """
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="No filename provided.")
+    content = await file.read()
+    try:
+        parsed = _parse_xls_file(content, file.filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    _save_cached_lists(parsed)
+    logger.info(
+        "XLS lists applied: %d force_encrypt entries, %d force_no_encrypt entries loaded from '%s'.",
+        len(parsed["force_encrypt"]), len(parsed["force_no_encrypt"]), file.filename,
+    )
+    return {
+        "message": "Lists updated successfully.",
+        "force_encrypt_count": len(parsed["force_encrypt"]),
+        "force_no_encrypt_count": len(parsed["force_no_encrypt"]),
+        "cache_path": LISTS_CACHE_PATH,
+    }
+
+
+@app.get("/lists")
+def get_lists():
+    """Return the currently cached force_encrypt / force_no_encrypt lists."""
+    cached = _load_cached_lists()
+    return {
+        "force_encrypt": [
+            e if isinstance(e, str) else e.model_dump()
+            for e in cached["force_encrypt"]
+        ],
+        "force_no_encrypt": cached["force_no_encrypt"],
+    }
+
+
+@app.delete("/lists")
+def delete_lists():
+    """Clear the cached lists."""
+    if os.path.isfile(LISTS_CACHE_PATH):
+        os.remove(LISTS_CACHE_PATH)
+        logger.info("Lists cache cleared.")
+    return {"message": "Lists cache cleared."}
+
+
 @app.post("/anonymize", response_model=AnonymizeResponse)
 async def anonymize(req: AnonymizeRequest):
     """Detect and encrypt PII in text. Analyzes in all provided languages in parallel."""
     languages = list(set(req.languages or [LANGUAGE]))
+
+    # Merge per-request values with the persistent cache from the last /upload-lists call
+    cached = _load_cached_lists()
+    force_encrypt: list = list(cached["force_encrypt"]) + list(req.force_encrypt or [])
+    force_no_encrypt: list[str] = list(cached["force_no_encrypt"]) + list(req.force_no_encrypt or [])
+
+    if cached["force_encrypt"] or cached["force_no_encrypt"]:
+        logger.info(
+            "Applying cached lists: %d force_encrypt, %d force_no_encrypt entries.",
+            len(cached["force_encrypt"]), len(cached["force_no_encrypt"]),
+        )
+
+    if force_encrypt and force_no_encrypt:
+        encrypt_values = {
+            (e if isinstance(e, str) else e.value).lower()
+            for e in force_encrypt
+        }
+        no_encrypt_values = {v.lower() for v in force_no_encrypt}
+        conflicts = encrypt_values & no_encrypt_values
+        if conflicts:
+            logger.warning(
+                "Conflicting values found in both force_encrypt and force_no_encrypt: %s. "
+                "force_encrypt takes priority.",
+                sorted(conflicts),
+            )
 
     async with httpx.AsyncClient(timeout=30.0) as client:
 
@@ -216,9 +420,33 @@ async def anonymize(req: AnonymizeRequest):
 
         analyzer_results = _deduplicate_entities(analyzer_results)
 
+        # Remove entities that overlap with force_no_encrypt values (false-positive suppression)
+        if force_no_encrypt:
+            text_lower = req.text.lower()
+            blocked_spans: list[tuple[int, int]] = []
+            for value in force_no_encrypt:
+                value_lower = value.lower()
+                search_start = 0
+                while True:
+                    pos = text_lower.find(value_lower, search_start)
+                    if pos == -1:
+                        break
+                    blocked_spans.append((pos, pos + len(value)))
+                    search_start = pos + len(value)
+            if blocked_spans:
+                analyzer_results = [
+                    e for e in analyzer_results
+                    if not any(
+                        bs < e["end"] and e["start"] < be
+                        for bs, be in blocked_spans
+                    )
+                ]
+
         # Force-encrypt specific values regardless of Presidio detection (case-insensitive)
         text_lower = req.text.lower()
-        for value in req.force_encrypt or []:
+        for entry in force_encrypt:
+            value = entry if isinstance(entry, str) else entry.value
+            entity_type = "CUSTOM" if isinstance(entry, str) else entry.entity_type
             value_lower = value.lower()
             search_start = 0
             while True:
@@ -229,7 +457,7 @@ async def anonymize(req: AnonymizeRequest):
                     "start": pos,
                     "end": pos + len(value),
                     "score": 1.0,
-                    "entity_type": "CUSTOM",
+                    "entity_type": entity_type,
                 })
                 search_start = pos + len(value)
 
